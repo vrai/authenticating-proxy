@@ -51,24 +51,30 @@ checklist.
      or admin rights (e.g. `DELETE /Items/{id}`), verify the target's type
      and visibility before mutating (404 otherwise). Also verify parent/target
      IDs exist on nested reads and before writes (404 otherwise).
-   - Strip host filesystem paths, download/tracking hashes, and internal
-     image/URL fields; use key allowlists on nested free-form dicts (e.g.
-     `history.data`, `command.body`) rather than relying only on a flat
-     denylist.
+   - When an upstream actually exposes host filesystem paths, download/tracking
+     hashes, or internal image/URL fields (or free-text fields that may hold
+     URLs with passkeys, scrubbed across any RFC 3986 scheme with `try/except
+     ValueError` around `urlsplit`), strip them and use key allowlists on
+     nested free-form dicts (e.g. `history.data`, `command.body`) rather than
+     relying only on a flat denylist. Otherwise pass safe upstream objects
+     through as-is.
    - Leave out user accounts, admin, sharing, billing and credential
      endpoints unless the user explicitly asks for them.
 5. **Read-only means read-only.** If the proxy is read-only, it sends no
-   upstream request other than `GET` and the login call, and any other
+   upstream request other than `GET` and the login call (or allowlisted
+   read-only RPC methods for JSON-RPC-over-POST upstreams), and any other
    method from callers gets 405. Test both.
 6. **Don't leak upstream errors.**
    - Upstream 404 becomes 404.
    - Upstream 403 for objects owned by someone else also becomes 404, so the
      proxy doesn't reveal that the object exists.
-   - Unreachable upstream, upstream 5xx or a bad/invalid-JSON upstream
-     response becomes 502 with a fixed, generic message. Never include
-     upstream response bodies. Use fixed/sanitized messages for 400/422 and
-     409 too, and map upstream `400` conflict/validation errors appropriately
-     (e.g. "already exists" -> `ConflictError` 409, validation -> 422).
+   - Unreachable upstream, upstream 5xx or a bad/invalid-JSON/wrong-type
+     upstream response becomes 502 with a fixed, generic message (coerce JSON
+     `null` to `[]` only where the upstream uses `null` for empty lists).
+     Never include upstream response bodies. Use fixed/sanitized messages for
+     400/422 and 409 too, and map upstream `400` conflict/validation errors
+     appropriately (e.g. "already exists" -> `ConflictError` 409, validation
+     -> 422).
 7. **Logs:** log one line per request with the method, path, status and
    **token name**, never the token. Never log credentials. Quiet chatty
    client loggers, e.g. httpx at INFO, unless running in debug mode.
@@ -94,7 +100,8 @@ checklist.
    - Versioned under `/v1`, with JSON responses.
    - `GET /healthz` needs no token.
    - Interactive docs at `/docs` come free from FastAPI. Give routes `tags`,
-     `summary` and stable `operation_id`s.
+     `summary`, stable `operation_id`s and Pydantic `response_model`s (e.g. a
+     `Page` model for paginated lists).
    - Reshape upstream responses only where it helps callers. When using
      `{items, total, page, next_page}`, apply it consistently across list
      endpoints (unpaginated lists use `page: 1, next_page: null`), rewrite
@@ -104,14 +111,16 @@ checklist.
     - Log in at startup. Rejected credentials are fatal. An unreachable
       upstream only logs a warning, and the proxy logs in on the first
       request (upstream containers often start later).
-    - Cache the session or token and renew it before expiry (e.g. from a
-      JWT's `exp`, with a margin). On an upstream 401, renew it once and
-      retry. (For static API keys, verify once at startup and on 401 clear
-      cached state/user ID and raise `UpstreamError` rather than retrying.)
-    - Serialise logins with a lock, and renew only if no other request has
-      already done it. `LoginRejectedError` should subclass `UpstreamError`
-      (or be caught on lazy request-time login) so late rejections return 502,
-      not 500.
+    - Cache the session or token and renew it before expiry (from an explicit
+      expiry field like `expiresAt` or a JWT's `exp`, with a margin). On an
+      upstream 401, renew it once and retry. (For static API keys, verify once
+      at startup and on 401 clear cached state/user ID and raise `UpstreamError`
+      rather than retrying.)
+    - Serialise logins/verifications with a lock using double-checked locking
+      (re-check readiness inside the lock, and check that the cached token/session
+      hasn't already changed before renewing on 401/409). `LoginRejectedError`
+      should subclass `UpstreamError` (or be caught on lazy request-time login)
+      so late rejections return 502, not 500.
 
 ### Running and packaging
 
@@ -122,12 +131,13 @@ checklist.
     `--log-level` defaults to `"info"` (`debug`, `info`, `warning`, `error`)
     and configures `logging.basicConfig(..., format="%(asctime)s %(levelname)s %(name)s: %(message)s")`.
     Defer `uvicorn`/`create_app` imports inside `_serve` so `gen-token` and
-    `--help` stay fast, and catch `LoginRejectedError` in `_serve` to exit 1
-    without a traceback.
+    `--help` stay fast, and catch `LoginRejectedError`, `TokenConfigError`,
+    and `ValidationError` in `_serve` to exit 1 without a traceback.
 12. **Configuration comes from env vars or `.env`.**
     - Upstream settings (`<SERVICE>_URL` as `AnyHttpUrl`, `<SERVICE>_USERNAME`,
       `<SERVICE>_PASSWORD` / `_API_KEY`, `<SERVICE>_VERIFY_TLS`). Keep required
-      upstream settings without empty defaults so misconfiguration fails fast.
+      upstream settings without empty defaults (`min_length=1` where needed),
+      and normalize empty/whitespace optional `SecretStr` values to `None`.
     - `TOKENS_FILE`, `UPSTREAM_TIMEOUT`, `HOST` (default `127.0.0.1`) and
       `PORT` (default `8000`).
     - Hold secrets in `SecretStr`. Ship a commented `.env.example` and a
@@ -281,8 +291,9 @@ RequireWrite = require_scope(Scope.WRITE)
 ### `main.py`
 
 - `create_app()` takes optional `client` and `tokens` arguments so tests can
-  inject them. Skip `get_settings()` in `lifespan` when `client` is injected
-  so tests don't need `.env` or dummy settings defaults.
+  inject them. Skip `get_settings()` in `lifespan` whenever `client is not None`
+  (defaulting `tokens` to `[]` if omitted) so tests don't need `.env` or dummy
+  settings defaults.
 - **Lifespan:** load the tokens and warn if there are none. Build the
   upstream client and log in, following the startup rules in requirement 10.
   Store the client on `app.state` and close it on shutdown, but only if the
@@ -332,7 +343,8 @@ credentials or the network. Use `fastapi.testclient.TestClient` on
   - A missing or bad token gets 401 with a `WWW-Authenticate` header, and
     nothing is sent upstream.
   - A token without the needed scope gets 403 (test both `read`-only on
-    write routes and `write`-only on `GET` routes).
+    write routes and `write`-only on `GET` routes; for read-only proxies,
+    test an in-memory `TokenEntry(..., frozenset())`).
   - An upstream token (including upstream-style headers/params like
     `X-Api-Key`, `Token ...`, `?apikey=`) is rejected as a proxy token.
   - `load_tokens` accepts valid entries and rejects bad digests, unknown or
@@ -358,7 +370,8 @@ credentials or the network. Use `fastapi.testclient.TestClient` on
   if the upstream has more than one.
 - **OpenAPI:** the schema lists only the expected methods.
 - **CLI & skill E2E:** persist automated tests (e.g. `tests/test_skill_e2e.py`)
-  for `gen-token`/`serve` and every skill subcommand against live `uvicorn`
+  for `gen-token`/`serve`, loading `skills/<name>/.env` from disk (and
+  env-var precedence), and every skill subcommand against live `uvicorn`
   with the fake upstream.
 
 ## OpenClaw skill layout
@@ -375,8 +388,8 @@ skills/<skill-name>/
 - `from __future__ import annotations`. Only `argparse`, `json`, `os`,
   `sys`, `urllib.request`, `urllib.parse`, `urllib.error` and `pathlib`.
 - `ENV_PATH = Path(__file__).resolve().parent.parent / ".env"`. A minimal
-  `load_dotenv` that ignores comments and blank lines, strips quotes and
-  uses `os.environ.setdefault`, so real env vars win.
+  `load_dotenv` that ignores comments and blank lines, strips matching outer
+  quote pairs, and uses `os.environ.setdefault`, so real env vars win.
 - One `request()` helper with `timeout=TIMEOUT_SECONDS` (e.g. `60`) on
   `urlopen`. It fails with a message naming the missing variable and `ENV_PATH`
   if the URL or token is unset, sends the bearer token, handles `204 No Content`
@@ -388,12 +401,16 @@ skills/<skill-name>/
   Success prints indented JSON to stdout, using `ensure_ascii=False`.
 - **Subcommands:** one per user-meaningful operation, plus `health`, which
   sends no token. Use `argparse` `choices` for enumerations, and validate
-  IDs and relations locally so mistakes fail before any request.
+  IDs and relations locally via `fail(..., None)` (JSON stderr, exit 1) so
+  mistakes fail before any request.
 - **Booleans:** take `true`/`false` through a `bool_arg` type.
 - **Paging:** where it helps, add `--all` with a `--max-pages` cap and return
-  `{"items": ..., "total": ..., "truncated": ...}` consistently.
+  `{"items": ..., "total": ..., "truncated": ...}` (preserving list-level
+  summary fields like `total_price` if present).
 - **Search:** if the upstream has none, add a client-side `find` that scans
-  pages, with a cap and a `truncated` flag.
+  pages (optionally `--within RESOURCE ID RELATION`, matching only against
+  an allowlist of text fields—never IDs/IRIs/timestamps), returning
+  `{"items": ..., "scanned": <items_scanned>, "truncated": ...}`.
 
 ### The skill's SKILL.md
 
@@ -413,8 +430,8 @@ skills/<skill-name>/
   IDs always come from earlier output and are never invented; if a name
   matches several objects, ask which one.
 - **Output:** example JSON shapes, the stderr error shape and what each
-  status code means. Include `null` (unreachable) and say which errors are
-  worth one retry (502).
+  status code means (including `403` and `null` for unreachable), and say
+  which errors are worth one retry (502).
 - **Safety:**
   - Which actions are harmless, which explicit user-requested single writes can
     proceed directly, and which need confirmation (deletes, overwrites,
