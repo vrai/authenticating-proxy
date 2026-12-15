@@ -31,8 +31,9 @@ checklist.
      Each entry has a unique `name`, a `sha256` and a list of `scopes`.
    - Compare hashes with `hmac.compare_digest`, checking every entry so that
      timing doesn't reveal which one matched.
-   - A `gen-token` CLI command prints the raw token to stderr and the TOML
-     block to stdout, so `>> tokens.toml` appends it.
+   - A `gen-token` CLI command prints the bare raw token on its own line to
+     stderr and the `[[tokens]]` TOML block (with a leading `\n`) to stdout,
+     so `>> tokens.toml` appends safely even without a trailing newline.
    - To revoke a token, delete its block and restart the proxy.
    - An upstream token must never work as a proxy token. Write a test for it.
 3. **Scopes:** use `read` and, only if the proxy writes, `write`. A read-only
@@ -43,7 +44,12 @@ checklist.
      upstream URL from caller-supplied path segments, and never offer a
      generic pass-through.
    - Validate IDs with a strict type (a UUID, an int or a regex `Path`
-     pattern) so values like `../users` can't reach the upstream.
+     pattern) so values like `../users` can't reach the upstream. Also
+     allowlist filter/sort/enum query parameters (`StrEnum`/`Literal`/regex)
+     rather than forwarding arbitrary strings.
+   - When an upstream endpoint is polymorphic or the upstream key has broad
+     or admin rights (e.g. `DELETE /Items/{id}`), verify the target's type
+     and visibility before mutating (404 otherwise).
    - Leave out user accounts, admin, sharing, billing and credential
      endpoints unless the user explicitly asks for them.
 5. **Read-only means read-only.** If the proxy is read-only, it sends no
@@ -53,9 +59,10 @@ checklist.
    - Upstream 404 becomes 404.
    - Upstream 403 for objects owned by someone else also becomes 404, so the
      proxy doesn't reveal that the object exists.
-   - Unreachable upstream, upstream 5xx or a bad upstream response becomes
-     502 with a fixed, generic message. Never include upstream response
-     bodies.
+   - Unreachable upstream, upstream 5xx or a bad/invalid-JSON upstream
+     response becomes 502 with a fixed, generic message. Never include
+     upstream response bodies. Use fixed/sanitized messages for 400/422 and
+     409 too.
 7. **Logs:** log one line per request with the method, path, status and
    **token name**, never the token. Never log credentials. Quiet chatty
    client loggers, e.g. httpx at INFO, unless running in debug mode.
@@ -72,8 +79,11 @@ checklist.
      `argparse`) for everything else.
 
    If the upstream only has a synchronous SDK, run each call with
-   `asyncio.to_thread` while holding one `asyncio.Lock`. Add other dependencies
-   only when there's no reasonable alternative, and say why.
+   `asyncio.to_thread` while holding one `asyncio.Lock`. If caching state to
+   disk, write atomically (`tempfile.mkstemp` in the same directory,
+   `os.chmod(..., 0o600)`, `os.replace`), fall back to a full sync if the
+   cache is corrupt, and sync *before* rendering mutation responses. Add other
+   dependencies only when there's no reasonable alternative, and say why.
 9. **REST API:**
    - Versioned under `/v1`, with JSON responses.
    - `GET /healthz` needs no token.
@@ -89,9 +99,12 @@ checklist.
       request (upstream containers often start later).
     - Cache the session or token and renew it before expiry (e.g. from a
       JWT's `exp`, with a margin). On an upstream 401, renew it once and
-      retry.
+      retry. (For static API keys, verify once at startup and on 401 clear
+      cached state/user ID and raise `UpstreamError` rather than retrying.)
     - Serialise logins with a lock, and renew only if no other request has
-      already done it.
+      already done it. `LoginRejectedError` should subclass `UpstreamError`
+      (or be caught on lazy request-time login) so late rejections return 502,
+      not 500.
 
 ### Running and packaging
 
@@ -101,9 +114,13 @@ checklist.
     `argparse`. `--scopes` is comma-separated (default `"read"`);
     `--log-level` defaults to `"info"` (`debug`, `info`, `warning`, `error`)
     and configures `logging.basicConfig(..., format="%(asctime)s %(levelname)s %(name)s: %(message)s")`.
+    Defer `uvicorn`/`create_app` imports inside `_serve` so `gen-token` and
+    `--help` stay fast, and catch `LoginRejectedError` in `_serve` to exit 1
+    without a traceback.
 12. **Configuration comes from env vars or `.env`.**
-    - Upstream settings (`<SERVICE>_URL`, `<SERVICE>_USERNAME`,
-      `<SERVICE>_PASSWORD` / `_API_KEY`, `<SERVICE>_VERIFY_TLS`).
+    - Upstream settings (`<SERVICE>_URL` as `AnyHttpUrl`, `<SERVICE>_USERNAME`,
+      `<SERVICE>_PASSWORD` / `_API_KEY`, `<SERVICE>_VERIFY_TLS`). Keep required
+      upstream settings without empty defaults so misconfiguration fails fast.
     - `TOKENS_FILE`, `UPSTREAM_TIMEOUT`, `HOST` (default `127.0.0.1`) and
       `PORT` (default `8000`).
     - Hold secrets in `SecretStr`. Ship a commented `.env.example` and a
@@ -119,9 +136,12 @@ checklist.
       `env_file: .env`, forces `HOST=0.0.0.0`, `PORT=8000` and
       `TOKENS_FILE=/app/tokens.toml` inside the container, and publishes
       `"${HOST:-127.0.0.1}:${PORT:-8000}:8000"`.
-    - It bind-mounts `./tokens.toml` read-only and adds a named volume only
-      if the proxy keeps state.
-    - `.dockerignore` excludes `.venv`, `.env`, `tokens.toml` and the tests.
+    - It bind-mounts `./tokens.toml` read-only and adds a named volume (e.g.
+      `/data`, `chown`ed to the non-root user in `Dockerfile`, with
+      `STATE_FILE=/data/...` in `docker-compose.yml`) only if the proxy keeps
+      state.
+    - `.dockerignore` excludes `.venv`, `.env`, `.env.*`, `tokens.toml`,
+      `.git`, `skills`, and `tests`.
 
 ### Repository
 
@@ -218,9 +238,10 @@ def hash_token(token: str) -> str: return hashlib.sha256(token.encode()).hexdige
 def generate_token() -> str: return secrets.token_urlsafe(32)
 
 def load_tokens(path: Path) -> list[TokenEntry]:
-    # Parse [[tokens]] entries. Raise TokenConfigError for: a missing file,
-    # missing keys, an unknown scope, a digest that isn't 64 lowercase hex
-    # characters, or a duplicate name.
+    # Parse [[tokens]] entries. Raise TokenConfigError for: a missing file or
+    # OSError/TOMLDecodeError, invalid types, missing/blank name, empty or
+    # unknown scopes, a digest that isn't 64 lowercase hex characters, or a
+    # duplicate name.
     ...
 
 def match_token(entries: list[TokenEntry], token: str) -> TokenEntry | None:
@@ -253,14 +274,15 @@ RequireWrite = require_scope(Scope.WRITE)
 ### `main.py`
 
 - `create_app()` takes optional `client` and `tokens` arguments so tests can
-  inject them.
+  inject them. Skip `get_settings()` in `lifespan` when `client` is injected
+  so tests don't need `.env` or dummy settings defaults.
 - **Lifespan:** load the tokens and warn if there are none. Build the
   upstream client and log in, following the startup rules in requirement 10.
   Store the client on `app.state` and close it on shutdown, but only if the
   app created it.
 - **Exception handlers:** `NotFoundError` returns 404 `{"detail": "Not found"}`.
-  `ConflictError` returns 409, if there are writes. `UpstreamError` returns
-  502 with its fixed message.
+  `ConflictError` returns 409 (only include if the proxy has 409 conflicts).
+  `UpstreamError` returns 502 with a fixed generic message.
 - **`/healthz`:** returns `{"status": "ok"}` with `tags=["health"]`.
 - **Middleware:** an HTTP middleware logs
   `"%s %s -> %d [token=%s]"` using `getattr(request.state, "token_name", "-")`.
@@ -271,19 +293,21 @@ RequireWrite = require_scope(Scope.WRITE)
 
 - Use one `httpx.AsyncClient` with `base_url`, `timeout`, `verify` and an
   optional `transport` argument; tests inject `httpx.MockTransport` there.
-- Expose narrow methods, such as `get(path, params)` or typed operations. A
-  read-only proxy should have no method that sends anything but `GET` and
-  the login.
+- Expose narrow methods, such as `get(path, params)` and narrow typed write
+  methods (not generic `post`/`delete`). A read-only proxy should have no
+  method that sends anything but `GET` and the login.
 - Convert `httpx.HTTPError` and unexpected status codes into
   `UpstreamError`, logging only the exception type or status code.
 
 ### Routes
 
-When several resources share the same shape, generate the routes in a loop
-from a declarative allowlist (e.g. a `RESOURCES` mapping). Each resource then
-gets a list route, a get route and a route per relation, all with fixed paths
-and typed IDs. When resources differ a lot, write explicit route modules.
-Request bodies for writes use pydantic models with `extra="forbid"`.
+Use one `APIRouter` per scope (`dependencies=[RequireRead]`, `[RequireWrite]`,
+etc.) so auth cannot be forgotten on a route. When several resources share the
+same shape, generate the routes in a loop from a declarative allowlist (e.g. a
+`RESOURCES` mapping). Each resource then gets a list route, a get route and a
+route per relation, all with fixed paths and typed IDs. When resources differ
+a lot, write explicit route modules. Request bodies for writes use pydantic
+models with `extra="forbid"`.
 
 ### Tests
 
@@ -296,23 +320,27 @@ credentials or the network. Use `fastapi.testclient.TestClient` on
   - `/healthz` needs no token.
   - A missing or bad token gets 401 with a `WWW-Authenticate` header, and
     nothing is sent upstream.
-  - A token without the needed scope gets 403.
+  - A token without the needed scope gets 403 (test both `read`-only on
+    write routes and `write`-only on `GET` routes).
   - An upstream token is rejected as a proxy token.
-  - `load_tokens` accepts valid entries and rejects bad digests, unknown
-    scopes and duplicate names.
+  - `load_tokens` accepts valid entries and rejects bad digests, unknown or
+    empty scopes, blank/duplicate names, and missing/malformed TOML files.
 - **Allowlist:**
   - Unlisted resources and relations get 404.
-  - Malformed IDs get 422.
-  - Non-GET methods get 405 when the proxy is read-only.
+  - Malformed IDs and disallowed query/enum values get 422.
+  - Unsupported HTTP methods get 405 (for both read-only and read/write).
   - None of these send anything upstream.
 - **Upstream session:**
-  - The token is cached across requests.
+  - The token is cached across requests and concurrent logins are serialized.
   - It's renewed before expiry, and again after an upstream 401.
-  - A rejected login raises `LoginRejectedError`.
-- **Errors:**
+  - A rejected login raises `LoginRejectedError` (fatal at startup, 502 on
+    lazy first-request login), and unreachable startup recovers on first request.
+- **Errors & logs:**
   - Upstream 403 becomes 404.
-  - Upstream 5xx becomes 502, with no upstream detail in the body.
-  - Credentials never appear in any response.
+  - Upstream 5xx, `ConnectError`, and invalid JSON become 502, with no upstream
+    detail in the body.
+  - Credentials never appear in any response or log (`caplog` checks
+    `[token=<name>]` and absence of tokens/secrets).
 - **Reshaping:** pagination maps correctly, links are rewritten and both
   response formats are handled if the upstream has more than one.
 - **OpenAPI:** the schema lists only the expected methods.
@@ -333,19 +361,20 @@ skills/<skill-name>/
 - `ENV_PATH = Path(__file__).resolve().parent.parent / ".env"`. A minimal
   `load_dotenv` that ignores comments and blank lines, strips quotes and
   uses `os.environ.setdefault`, so real env vars win.
-- One `request()` helper. It fails with a message naming the missing
-  variable and `ENV_PATH` if the URL or token is unset, sends the bearer
-  token and parses JSON. On `HTTPError` it extracts `detail` and calls
-  `fail(detail, code)`. On `URLError` it calls `fail("Cannot reach ...",
-  None)`.
+- One `request()` helper with `timeout=TIMEOUT_SECONDS` (e.g. `60`) on
+  `urlopen`. It fails with a message naming the missing variable and `ENV_PATH`
+  if the URL or token is unset, sends the bearer token, handles `204 No Content`
+  cleanly, and parses JSON. On `HTTPError` it extracts JSON `detail` (falling
+  back to `f"HTTP {exc.code}"`, never raw HTML/text) and calls
+  `fail(detail, code)`. On `URLError` it calls `fail("Cannot reach ...", None)`.
 - `fail()` prints `{"error": ..., "status": ...}` to stderr and exits 1.
   Success prints indented JSON to stdout, using `ensure_ascii=False`.
 - **Subcommands:** one per user-meaningful operation, plus `health`, which
   sends no token. Use `argparse` `choices` for enumerations, and validate
   IDs and relations locally so mistakes fail before any request.
 - **Booleans:** take `true`/`false` through a `bool_arg` type.
-- **Paging:** where it helps, add `--all` with a `--max-pages` cap and report
-  `truncated`.
+- **Paging:** where it helps, add `--all` with a `--max-pages` cap and return
+  `{"items": ..., "total": ..., "truncated": ...}` consistently.
 - **Search:** if the upstream has none, add a client-side `find` that scans
   pages, with a cap and a `truncated` flag.
 
@@ -361,10 +390,11 @@ skills/<skill-name>/
   - Never print, log or echo the token, and never write either value into a
     tracked file.
   - If a value is missing, ask the user; don't guess.
-- **How to invoke:** a bash block with one example per subcommand, then
-  notes on filters, paging, the domain's vocabulary (what nests in what,
-  where details live) and IDs. IDs always come from earlier output and are
-  never invented; if a name matches several objects, ask which one.
+- **How to invoke:** a bash block with one example per subcommand (using
+  relative `python3 scripts/<name>.py ...`), then notes on filters, paging,
+  the domain's vocabulary (what nests in what, where details live) and IDs.
+  IDs always come from earlier output and are never invented; if a name
+  matches several objects, ask which one.
 - **Output:** example JSON shapes, the stderr error shape and what each
   status code means. Include `null` (unreachable) and say which errors are
   worth one retry (502).
