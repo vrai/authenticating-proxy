@@ -1,6 +1,6 @@
 ---
 name: authenticating-proxy
-description: Builds a small async REST proxy that stands in front of a third-party service (a self-hosted app or a cloud API), holds that service's credentials, and gives callers their own revocable bearer tokens instead. Also builds the matching OpenClaw skill so agents can call the proxy. Use when the user wants agents or scripts to reach a service without ever seeing its real password, API key or session token, e.g. "make a proxy for X like keep_proxy".
+description: Builds a small async REST proxy that stands in front of a third-party service (a self-hosted app or a cloud API), holds that service's credentials, and gives callers their own revocable bearer tokens instead. Also builds the matching OpenClaw skill so agents can call the proxy. Use when the user wants agents or scripts to reach a service without ever seeing its real password, API key or session token, e.g. "make an authenticating proxy for X".
 ---
 
 # Authenticating proxy + OpenClaw skill
@@ -13,11 +13,6 @@ You will build two things:
 2. **An OpenClaw skill**: a `SKILL.md` and a standard-library Python script
    that let agents call the proxy. The skill reads the proxy URL and token
    from a `.env` file in the skill's own folder.
-
-Reference implementations: `keep_proxy` (Google Keep, read/write, wraps a
-synchronous library) and `koillection_readonly_proxy` (Koillection,
-read-only, async HTTP client). When they exist on disk, read the closer match
-before starting and follow its style.
 
 ## Requirements
 
@@ -77,9 +72,8 @@ checklist.
      `argparse`) for everything else.
 
    If the upstream only has a synchronous SDK, run each call with
-   `asyncio.to_thread` while holding one `asyncio.Lock`, as `keep_proxy`
-   does. Add other dependencies only when there's no reasonable alternative,
-   and say why.
+   `asyncio.to_thread` while holding one `asyncio.Lock`. Add other dependencies
+   only when there's no reasonable alternative, and say why.
 9. **REST API:**
    - Versioned under `/v1`, with JSON responses.
    - `GET /healthz` needs no token.
@@ -103,7 +97,10 @@ checklist.
 
 11. **Runnable from the command line with uv.** The CLI is
     `<name>-proxy serve [--host] [--port] [--log-level]` and
-    `<name>-proxy gen-token --name NAME [--scopes ...]`, using `argparse`.
+    `<name>-proxy gen-token --name NAME [--scopes read,write]`, using
+    `argparse`. `--scopes` is comma-separated (default `"read"`);
+    `--log-level` defaults to `"info"` (`debug`, `info`, `warning`, `error`)
+    and configures `logging.basicConfig(..., format="%(asctime)s %(levelname)s %(name)s: %(message)s")`.
 12. **Configuration comes from env vars or `.env`.**
     - Upstream settings (`<SERVICE>_URL`, `<SERVICE>_USERNAME`,
       `<SERVICE>_PASSWORD` / `_API_KEY`, `<SERVICE>_VERIFY_TLS`).
@@ -113,10 +110,14 @@ checklist.
       `tokens.example.toml`.
 13. **Docker:**
     - The `Dockerfile` only builds the image: `python:3.12-slim`, uv copied
-      from `ghcr.io/astral-sh/uv`, `uv sync --locked`, a non-root user and
-      `CMD ["<name>-proxy", "serve"]`.
-    - `docker-compose.yml` runs it. It uses `env_file: .env`, forces
-      `HOST=0.0.0.0` and `PORT=8000` inside the container, and publishes
+      from `ghcr.io/astral-sh/uv`, `ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_DEV=1`,
+      `uv sync --locked --no-install-project` (with `pyproject.toml`, `uv.lock`,
+      `README.md`) then `COPY src ./src` and `uv sync --locked`, a non-root
+      user (`useradd --system --uid 10001`), `ENV PATH="/app/.venv/bin:$PATH"`,
+      and `CMD ["<name>-proxy", "serve"]`.
+    - `docker-compose.yml` runs it with `restart: unless-stopped`, uses
+      `env_file: .env`, forces `HOST=0.0.0.0`, `PORT=8000` and
+      `TOKENS_FILE=/app/tokens.toml` inside the container, and publishes
       `"${HOST:-127.0.0.1}:${PORT:-8000}:8000"`.
     - It bind-mounts `./tokens.toml` read-only and adds a named volume only
       if the proxy keeps state.
@@ -260,8 +261,9 @@ RequireWrite = require_scope(Scope.WRITE)
 - **Exception handlers:** `NotFoundError` returns 404 `{"detail": "Not found"}`.
   `ConflictError` returns 409, if there are writes. `UpstreamError` returns
   502 with its fixed message.
+- **`/healthz`:** returns `{"status": "ok"}` with `tags=["health"]`.
 - **Middleware:** an HTTP middleware logs
-  `"%s %s -> %d [token=%s]"` using `request.state.token_name`.
+  `"%s %s -> %d [token=%s]"` using `getattr(request.state, "token_name", "-")`.
 - **`cli.py serve`:** calls `uvicorn.run(create_app(settings), ...,
   access_log=False)`, because the middleware already logs requests.
 
@@ -278,11 +280,10 @@ RequireWrite = require_scope(Scope.WRITE)
 ### Routes
 
 When several resources share the same shape, generate the routes in a loop
-from a declarative allowlist, as `koillection_readonly_proxy` does with
-`RESOURCES`. Each resource then gets a list route, a get route and a route
-per relation, all with fixed paths and typed IDs. When resources differ a
-lot, write explicit route modules, as `keep_proxy` does. Request bodies for
-writes use pydantic models with `extra="forbid"`.
+from a declarative allowlist (e.g. a `RESOURCES` mapping). Each resource then
+gets a list route, a get route and a route per relation, all with fixed paths
+and typed IDs. When resources differ a lot, write explicit route modules.
+Request bodies for writes use pydantic models with `extra="forbid"`.
 
 ### Tests
 
