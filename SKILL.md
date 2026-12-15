@@ -49,7 +49,12 @@ checklist.
      rather than forwarding arbitrary strings.
    - When an upstream endpoint is polymorphic or the upstream key has broad
      or admin rights (e.g. `DELETE /Items/{id}`), verify the target's type
-     and visibility before mutating (404 otherwise).
+     and visibility before mutating (404 otherwise). Also verify parent/target
+     IDs exist on nested reads and before writes (404 otherwise).
+   - Strip host filesystem paths, download/tracking hashes, and internal
+     image/URL fields; use key allowlists on nested free-form dicts (e.g.
+     `history.data`, `command.body`) rather than relying only on a flat
+     denylist.
    - Leave out user accounts, admin, sharing, billing and credential
      endpoints unless the user explicitly asks for them.
 5. **Read-only means read-only.** If the proxy is read-only, it sends no
@@ -62,7 +67,8 @@ checklist.
    - Unreachable upstream, upstream 5xx or a bad/invalid-JSON upstream
      response becomes 502 with a fixed, generic message. Never include
      upstream response bodies. Use fixed/sanitized messages for 400/422 and
-     409 too.
+     409 too, and map upstream `400` conflict/validation errors appropriately
+     (e.g. "already exists" -> `ConflictError` 409, validation -> 422).
 7. **Logs:** log one line per request with the method, path, status and
    **token name**, never the token. Never log credentials. Quiet chatty
    client loggers, e.g. httpx at INFO, unless running in debug mode.
@@ -89,10 +95,11 @@ checklist.
    - `GET /healthz` needs no token.
    - Interactive docs at `/docs` come free from FastAPI. Give routes `tags`,
      `summary` and stable `operation_id`s.
-   - Reshape upstream responses only where it helps callers. For example,
-     turn hypermedia pagination into `{items, total, page, next_page}`,
-     rewrite upstream links to proxy paths and drop JSON-LD `@context`.
-     Otherwise pass objects through as-is.
+   - Reshape upstream responses only where it helps callers. When using
+     `{items, total, page, next_page}`, apply it consistently across list
+     endpoints (unpaginated lists use `page: 1, next_page: null`), rewrite
+     upstream links to proxy paths and drop JSON-LD `@context`. Otherwise
+     pass objects through as-is.
 10. **Upstream sessions:**
     - Log in at startup. Rejected credentials are fatal. An unreachable
       upstream only logs a warning, and the proxy logs in on the first
@@ -291,11 +298,15 @@ RequireWrite = require_scope(Scope.WRITE)
 
 ### Upstream client
 
-- Use one `httpx.AsyncClient` with `base_url`, `timeout`, `verify` and an
-  optional `transport` argument; tests inject `httpx.MockTransport` there.
+- Use one `httpx.AsyncClient` with `base_url=url.rstrip("/") + "/"` (using
+  relative upstream paths without a leading `/` so reverse-proxy subpaths are
+  preserved), `follow_redirects=False` (so credentials never leak on redirects),
+  `timeout`, `verify` and an optional `transport` argument; tests inject
+  `httpx.MockTransport` there.
 - Expose narrow methods, such as `get(path, params)` and narrow typed write
-  methods (not generic `post`/`delete`). A read-only proxy should have no
-  method that sends anything but `GET` and the login.
+  methods (not generic `post`/`delete`). Handle empty `200`/`202` bodies
+  cleanly (`{}`). A read-only proxy should have no method that sends anything
+  but `GET` and the login.
 - Convert `httpx.HTTPError` and unexpected status codes into
   `UpstreamError`, logging only the exception type or status code.
 
@@ -322,7 +333,8 @@ credentials or the network. Use `fastapi.testclient.TestClient` on
     nothing is sent upstream.
   - A token without the needed scope gets 403 (test both `read`-only on
     write routes and `write`-only on `GET` routes).
-  - An upstream token is rejected as a proxy token.
+  - An upstream token (including upstream-style headers/params like
+    `X-Api-Key`, `Token ...`, `?apikey=`) is rejected as a proxy token.
   - `load_tokens` accepts valid entries and rejects bad digests, unknown or
     empty scopes, blank/duplicate names, and missing/malformed TOML files.
 - **Allowlist:**
@@ -341,9 +353,13 @@ credentials or the network. Use `fastapi.testclient.TestClient` on
     detail in the body.
   - Credentials never appear in any response or log (`caplog` checks
     `[token=<name>]` and absence of tokens/secrets).
-- **Reshaping:** pagination maps correctly, links are rewritten and both
-  response formats are handled if the upstream has more than one.
+- **Reshaping & subpaths:** pagination maps correctly, links are rewritten,
+  `base_url` subpaths are preserved, and both response formats are handled
+  if the upstream has more than one.
 - **OpenAPI:** the schema lists only the expected methods.
+- **CLI & skill E2E:** persist automated tests (e.g. `tests/test_skill_e2e.py`)
+  for `gen-token`/`serve` and every skill subcommand against live `uvicorn`
+  with the fake upstream.
 
 ## OpenClaw skill layout
 
@@ -364,9 +380,10 @@ skills/<skill-name>/
 - One `request()` helper with `timeout=TIMEOUT_SECONDS` (e.g. `60`) on
   `urlopen`. It fails with a message naming the missing variable and `ENV_PATH`
   if the URL or token is unset, sends the bearer token, handles `204 No Content`
-  cleanly, and parses JSON. On `HTTPError` it extracts JSON `detail` (falling
-  back to `f"HTTP {exc.code}"`, never raw HTML/text) and calls
-  `fail(detail, code)`. On `URLError` it calls `fail("Cannot reach ...", None)`.
+  cleanly, and parses JSON (catching `JSONDecodeError` via `fail()`). On
+  `HTTPError` it extracts JSON `detail` (falling back to `f"HTTP {exc.code}"`,
+  never raw HTML/text) and calls `fail(detail, code)`. On `URLError` it calls
+  `fail("Cannot reach ...", None)`.
 - `fail()` prints `{"error": ..., "status": ...}` to stderr and exits 1.
   Success prints indented JSON to stdout, using `ensure_ascii=False`.
 - **Subcommands:** one per user-meaningful operation, plus `health`, which
@@ -399,8 +416,9 @@ skills/<skill-name>/
   status code means. Include `null` (unreachable) and say which errors are
   worth one retry (502).
 - **Safety:**
-  - Which actions are harmless and which need confirmation (deletes,
-    overwrites, archiving).
+  - Which actions are harmless, which explicit user-requested single writes can
+    proceed directly, and which need confirmation (deletes, overwrites,
+    archiving, bulk/ambiguous edits).
   - What the skill deliberately can't do.
   - A privacy note if the data is personal.
 
@@ -413,5 +431,6 @@ skills/<skill-name>/
 - `git check-ignore -v .env tokens.toml skills/<skill-name>/.env` shows all
   three ignored.
 - No real credentials appear in any tracked file.
-- The README covers setup, configuration, the API, status codes, Docker,
-  tests and authorship.
+- The README covers setup, configuration, OpenClaw skill setup, startup
+  credential-check/rotation behavior, `chmod 600 .env` (for admin keys),
+  the API, status codes, Docker, tests and authorship.
