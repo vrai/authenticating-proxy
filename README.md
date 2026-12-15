@@ -8,7 +8,7 @@ The proxy is protected by its own access tokens which can be revoked without nee
 
 ## Architecture & Credential Boundaries
 
-The proxy servers are generated as FastAPI / uvicorn Python scripts. The access tokens for the calling agents are held in a `tokens.toml` file. Information about the target service (including the URL, access tokens / login details, etc) are held in a `.env` file. The `authenticating-proxy` skill will generate `tokens.toml.example` and `.env.example` files that can be copied and populated.
+The proxy servers are generated as FastAPI / uvicorn Python scripts. The access tokens for the calling agents are held in a `tokens.toml` file. Information about the target service (including the URL, access tokens / login details, etc) are held in a `.env` file. The `authenticating-proxy` skill will generate `tokens.example.toml` and `.env.example` files that can be copied and populated.
 
 Note that the proxy job has functionality built in to generate new client tokens, so it's not necessary to manually populate `tokens.toml`. However the `.env` file will need to be manually populated.
 
