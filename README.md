@@ -6,6 +6,10 @@ The goal is to allow agent harness, OpenClaw in particular, to be able to call b
 
 The proxy is protected by its own access tokens which can be revoked without needing to revoke the target API's authentication details.
 
+## AI Use
+
+This skills was developed using Gemini and Claude, with human direction and review.
+
 ## Architecture & Credential Boundaries
 
 The proxy servers are generated as FastAPI / uvicorn Python scripts. The access tokens for the calling agents are held in a `tokens.toml` file. Information about the target service (including the URL, access tokens / login details, etc) are held in a `.env` file. The `authenticating-proxy` skill will generate `tokens.example.toml` and `.env.example` files that can be copied and populated.
